@@ -27,12 +27,19 @@ export type PageWindow = Window &
     }
   }
 
+export interface BiliQuotaExceededEvent {
+  criticalBufferLevel?: number
+  mediaType?: string
+}
+
 export interface BiliDashPlayer {
   isDynamic?: () => boolean
   getStableBufferTime?: () => number
   getBufferTimeAtTopQuality?: () => number
   getBufferTimeAtTopQualityLongForm?: () => number
   getAverageThroughput?: (type: string) => number
+  setBufferToKeep?: (seconds: number) => void
+  on?: (event: string, listener: (payload?: BiliQuotaExceededEvent) => void) => void
   [key: string]: unknown
 }
 

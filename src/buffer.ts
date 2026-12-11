@@ -4,6 +4,7 @@ import {
   type BiliCorePlayer,
   type BiliDashPlayer,
   type BiliKernelStore,
+  type BiliQuotaExceededEvent,
 } from './config'
 import { patchThroughput } from './throughput'
 
@@ -13,6 +14,9 @@ const bufferReaders = [
   'getBufferTimeAtTopQualityLongForm',
 ] as const
 
+const minQuotaBufferSeconds = 20
+const customBufferToKeepSeconds = 5
+
 interface BufferPlayer {
   core: BiliCorePlayer
   dash: BiliDashPlayer
@@ -20,12 +24,79 @@ interface BufferPlayer {
   video: HTMLVideoElement
 }
 
+type BufferPolicyHost = NonNullable<BiliKernelStore['kernelAtom']>
+
+interface DashQuotaTracker {
+  cap: number | null
+  handledEvents: number
+  lastStoreQuota: number
+}
+
 let bufferTimer: ReturnType<typeof setInterval> | undefined
 let bufferOwner: { dash: BiliDashPlayer; seconds: number } | undefined
 let failedBufferDash: BiliDashPlayer | undefined
+const nativeBufferPolicies = new WeakMap<BufferPolicyHost, () => void>()
+const dashQuotaTrackers = new WeakMap<BiliDashPlayer, DashQuotaTracker>()
+const quotaListenerAttached = new WeakSet<BiliDashPlayer>()
 
 export function resetFailedBufferDash(): void {
   failedBufferDash = undefined
+}
+
+function patchBufferPolicy(store: BiliKernelStore): void {
+  const policy = store.kernelAtom
+  if (!policy || typeof policy.setBufferPolicy !== 'function' || nativeBufferPolicies.has(policy)) return
+  const nativeSetBufferPolicy = policy.setBufferPolicy
+  nativeBufferPolicies.set(policy, nativeSetBufferPolicy)
+  policy.setBufferPolicy = function patchedSetBufferPolicy(this: BufferPolicyHost) {
+    // 自定义向前缓冲开启时，阻止播放器在 MEDIA_PROGRESS 中反复将缓冲目标重置回 30s/20s。
+    if (state.bufferMinutes > 0) return
+    return nativeSetBufferPolicy.call(this)
+  }
+}
+
+function handleQuotaExceeded(dash: BiliDashPlayer, criticalBufferLevel?: number): void {
+  if (!state.bufferMinutes) return
+  const tracker = dashQuotaTrackers.get(dash)
+  if (!tracker) return
+  const requested = Math.round(state.bufferMinutes * 60)
+  let measuredCap: number
+  if (typeof criticalBufferLevel === 'number' && Number.isFinite(criticalBufferLevel) && criticalBufferLevel > 0) {
+    measuredCap = Math.floor(criticalBufferLevel * 0.85)
+  } else {
+    const ahead = getBufferedAhead()
+    const baseline = tracker.cap ?? (ahead !== null && ahead > 0 ? ahead : requested)
+    measuredCap = Math.floor(baseline * 0.75)
+  }
+  const nextCap =
+    tracker.cap !== null
+      ? Math.min(measuredCap, Math.floor(tracker.cap * 0.75), tracker.cap - 10)
+      : Math.min(measuredCap, requested > minQuotaBufferSeconds ? requested - 10 : requested)
+  tracker.cap = Math.max(minQuotaBufferSeconds, nextCap)
+}
+
+function ensureQuotaTracker(player: BufferPlayer): DashQuotaTracker {
+  let tracker = dashQuotaTrackers.get(player.dash)
+  if (!tracker) {
+    tracker = {
+      cap: null,
+      handledEvents: 0,
+      lastStoreQuota: player.store.state?.mseQuotaExceeded ?? 0,
+    }
+    dashQuotaTrackers.set(player.dash, tracker)
+  }
+  if (!quotaListenerAttached.has(player.dash) && typeof player.dash.on === 'function') {
+    quotaListenerAttached.add(player.dash)
+    const dash = player.dash
+    dash.on?.('quotaExceeded', (payload?: BiliQuotaExceededEvent) => {
+      const activeTracker = dashQuotaTrackers.get(dash)
+      if (!activeTracker) return
+      activeTracker.handledEvents += 1
+      handleQuotaExceeded(dash, payload?.criticalBufferLevel)
+      if (state.bufferMinutes > 0) syncBuffer()
+    })
+  }
+  return tracker
 }
 
 export function getBufferPlayer(): BufferPlayer | null {
@@ -62,13 +133,16 @@ function bufferTargetMatches(dash: BiliDashPlayer, target: number | undefined): 
 }
 
 function restoreNativeBuffer(player: BufferPlayer | null): boolean {
-  if (!player || player.store.state?.mseQuotaExceeded !== 0) return false
+  if (!player) return false
   const policy = player.store.kernelAtom
   const settings = policy?.getDynamicBuffer?.()
   if (!Array.isArray(settings) || !Number.isFinite(settings[0]) || settings[0] <= 0) return false
-  // 先还原原生初始值，再由播放器按当前播放位置计算其缓冲目标。
-  player.core.setStableBufferTime?.(settings[0])
-  policy?.setBufferPolicy?.()
+  const nativePolicy = policy ? (nativeBufferPolicies.get(policy) ?? policy.setBufferPolicy) : undefined
+  if ((player.store.state?.mseQuotaExceeded ?? 0) === 0) {
+    // 先还原原生初始值，再由播放器按当前播放位置计算其缓冲目标。
+    player.core.setStableBufferTime?.(settings[0])
+  }
+  nativePolicy?.call(policy)
   return true
 }
 
@@ -76,6 +150,10 @@ export function syncBuffer(): void {
   let player: BufferPlayer | null = null
   try {
     player = getBufferPlayer()
+    if (player) {
+      patchBufferPolicy(player.store)
+      ensureQuotaTracker(player)
+    }
     if (!state.bufferMinutes && !bufferOwner) {
       state.bufferStatus = '播放器默认'
       return
@@ -92,10 +170,6 @@ export function syncBuffer(): void {
     }
     state.bufferStatus = '等待兼容的 DASH 播放器'
     if (!player) return
-    if ((player.store.state?.mseQuotaExceeded ?? 0) > 0) {
-      state.bufferStatus = '播放器正在保护媒体缓冲配额'
-      return
-    }
     if (player.dash === failedBufferDash) {
       state.bufferStatus = '当前播放器未能应用目标'
       return
@@ -104,13 +178,27 @@ export function syncBuffer(): void {
       state.bufferStatus = '等待视频就绪'
       return
     }
-    const seconds = Math.round(state.bufferMinutes * 60)
-    if (!bufferTargetMatches(player.dash, seconds)) {
-      player.core.setStableBufferTime?.(seconds)
-      if (!bufferTargetMatches(player.dash, seconds)) throw new Error('Buffer target was not applied')
-      bufferOwner = { dash: player.dash, seconds }
+    const tracker = ensureQuotaTracker(player)
+    const currentStoreQuota = player.store.state?.mseQuotaExceeded ?? 0
+    const quotaDelta = currentStoreQuota - tracker.lastStoreQuota
+    if (quotaDelta > 0) {
+      const unhandled = quotaDelta - tracker.handledEvents
+      tracker.lastStoreQuota = currentStoreQuota
+      tracker.handledEvents = Math.max(0, tracker.handledEvents - quotaDelta)
+      if (unhandled > 0) handleQuotaExceeded(player.dash)
     }
-    state.bufferStatus = '目标已应用'
+    const requestedSeconds = Math.round(state.bufferMinutes * 60)
+    const effectiveTarget = tracker.cap !== null ? Math.min(requestedSeconds, tracker.cap) : requestedSeconds
+    if (!bufferTargetMatches(player.dash, effectiveTarget)) {
+      player.dash.setBufferToKeep?.(customBufferToKeepSeconds)
+      player.core.setStableBufferTime?.(effectiveTarget)
+      if (!bufferTargetMatches(player.dash, effectiveTarget)) throw new Error('Buffer target was not applied')
+      bufferOwner = { dash: player.dash, seconds: effectiveTarget }
+    }
+    state.bufferStatus =
+      effectiveTarget < requestedSeconds
+        ? `受浏览器配额限制，已自适应为 ${effectiveTarget} 秒`
+        : '目标已应用'
   } catch {
     if (player && state.bufferMinutes) {
       failedBufferDash = player.dash

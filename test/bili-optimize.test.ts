@@ -254,4 +254,132 @@ describe('bilibili-optimize.user.js bundle', () => {
     ;(sandbox.biliCdnDebug as (m: string) => string)('verbose')
     expect(gmStorage.get('bili-cdn-blacklist:debug')).toBe('verbose')
   })
+
+  it('applies forward buffer despite stale mseQuotaExceeded and adapts safely on live quotaExceeded', () => {
+    let stableBuffer = 30
+    let bufferToKeep = 20
+    const quotaListeners: Array<(payload?: { criticalBufferLevel?: number; mediaType?: string }) => void> = []
+    const menuCallbacks = new Map<string, () => void>()
+    const alerts: string[] = []
+    let nextPrompt: string | null = null
+    const intervals: Array<ReturnType<typeof setInterval>> = []
+
+    const dashMock = {
+      isDynamic: () => false,
+      getStableBufferTime: () => stableBuffer,
+      getBufferTimeAtTopQuality: () => stableBuffer,
+      getBufferTimeAtTopQualityLongForm: () => stableBuffer,
+      getAverageThroughput: (_type: string) => 30000,
+      setBufferToKeep: (s: number) => {
+        bufferToKeep = s
+      },
+      on: (event: string, listener: (payload?: { criticalBufferLevel?: number; mediaType?: string }) => void) => {
+        if (event === 'quotaExceeded') quotaListeners.push(listener)
+      },
+    }
+    const coreMock = {
+      video: { seeking: false, readyState: 4 },
+      getCorePlayer: () => dashMock,
+      setStableBufferTime: (s: number) => {
+        stableBuffer = s
+      },
+    }
+    const apiMock = { __core: () => coreMock }
+    const kernelState = { mseQuotaExceeded: 1 }
+    const kernelAtom = {
+      getDynamicBuffer: () => (kernelState.mseQuotaExceeded ? [20, 5, 25, 20, 30, 10] : [20, 5, 40, 20, 70, 20]),
+      setBufferPolicy() {
+        if (kernelState.mseQuotaExceeded) {
+          coreMock.setStableBufferTime(30)
+          dashMock.setBufferToKeep(10)
+        }
+      },
+    }
+
+    const gmStorage = new Map<string, unknown>([['bili-cdn-priority:forward-buffer-minutes', '5']])
+    const storage = new Map<string, string>()
+    const sandbox: Record<string, unknown> = {
+      GM_getValue: (k: string) => gmStorage.get(k),
+      GM_setValue: (k: string, v: unknown) => gmStorage.set(k, v),
+      GM_registerMenuCommand: (_caption: string, cb: () => void, opts?: { id?: string }) => {
+        if (opts?.id) menuCallbacks.set(opts.id, cb)
+        return opts?.id ?? _caption
+      },
+      GM_unregisterMenuCommand: () => {},
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: (fn: () => void, ms: number) => {
+        const id = setInterval(fn, ms)
+        intervals.push(id)
+        return id
+      },
+      clearInterval,
+      performance,
+      URL,
+      Request,
+      Response,
+      Headers,
+      AbortController,
+      AbortSignal,
+      Blob,
+      Uint8Array,
+      ArrayBuffer,
+      DOMException,
+      Event,
+      XMLHttpRequest: class {},
+      localStorage: {
+        getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
+        setItem: (k: string, v: string) => storage.set(k, String(v)),
+      },
+      location: { href: 'https://www.bilibili.com/video/BV1quota' },
+      prompt: () => nextPrompt,
+      alert: (msg: string) => alerts.push(msg),
+      player: apiMock,
+      nano: {
+        valueOf: () => [
+          {
+            api: apiMock,
+            kernelStore: {
+              dashKernel: coreMock,
+              state: kernelState,
+              kernelAtom,
+            },
+          },
+        ],
+      },
+      fetch: async () => new Response(null, { status: 404 }),
+    }
+    sandbox.window = sandbox
+    sandbox.unsafeWindow = sandbox
+
+    try {
+      const code = fs.readFileSync(bundlePath, 'utf8')
+      vm.runInNewContext(code, sandbox)
+
+      // 1. Stale mseQuotaExceeded=1 should not block applying 5 min (300s) target
+      expect(stableBuffer).toBe(300)
+      expect(bufferToKeep).toBe(5)
+
+      // 2. Bilibili MEDIA_PROGRESS calling setBufferPolicy() must not clobber back to 30s
+      kernelAtom.setBufferPolicy()
+      expect(stableBuffer).toBe(300)
+
+      // 3. Live quotaExceeded on current dash: Bilibili drops to 30s, script adapts to floor(120 * 0.85) = 102s
+      kernelState.mseQuotaExceeded += 1
+      coreMock.setStableBufferTime(30)
+      for (const listener of quotaListeners) listener({ criticalBufferLevel: 120, mediaType: 'video' })
+      expect(stableBuffer).toBe(102)
+      menuCallbacks.get('bili-cdn-status')?.()
+      expect(alerts.at(-1)).toContain('状态：受浏览器配额限制，已自适应为 102 秒')
+
+      // 4. Setting buffer target to 0 restores native policy (30s / bufferToKeep=10)
+      nextPrompt = '0'
+      menuCallbacks.get('bili-cdn-buffer')?.()
+      expect(stableBuffer).toBe(30)
+      expect(bufferToKeep).toBe(10)
+    } finally {
+      for (const id of intervals) clearInterval(id)
+    }
+  })
 })
