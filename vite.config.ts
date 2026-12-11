@@ -21,7 +21,7 @@ export default defineConfig({
         name: 'B 站优化',
         namespace: 'bilibili-optimize',
         version: getBuildVersion(),
-        description: 'B 站优化：CDN 选路回退、自定义向前缓冲、解除 30000 Kbps 测速上限、分片并发拉流',
+        description: 'B 站优化：CDN 选路与卡顿切线、自定义向前缓冲、解除 30000 Kbps 测速上限',
         match: ['*://www.bilibili.com/*', '*://player.bilibili.com/*'],
         'run-at': 'document-start',
         sandbox: 'raw',

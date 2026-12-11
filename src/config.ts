@@ -73,16 +73,14 @@ export const cdnPriority: ReadonlyArray<string | null> = [
   'akamai',
 ]
 
-export const stallMs = 4500
-export const maxBufferedRange = 8 * 1024 * 1024
-export const minSplitBytes = 512 * 1024
-export const minChunkBytes = 256 * 1024
-export const maxSplitBytes = 32 * 1024 * 1024
-export const maxConcurrency = 16
+export const stallMs = 3000
+export const slowCheckMs = 3000
+export const minSpeedBytesPerSec = 128 * 1024
+export const hostPenaltyMs = 60_000
+export const maxBufferedRange = 16 * 1024 * 1024
 
 export const debugKey = 'bili-cdn-blacklist:debug'
 export const bufferKey = 'bili-cdn-priority:forward-buffer-minutes'
-export const concurrencyKey = 'bili-cdn-priority:concurrency'
 
 export const debugLevels = new Map<DebugMode, number>([
   ['off', 0],
@@ -105,7 +103,6 @@ export const nextDebugMode: Record<DebugMode, DebugMode> = {
 export const state = {
   debugMode: 'info' as DebugMode,
   bufferMinutes: 0,
-  concurrency: 8,
   bufferStatus: '播放器默认',
   recentCdn: null as RecentCdnRecord | null,
 }
@@ -133,13 +130,6 @@ export function loadSavedSettings(): void {
   if (minutesRaw !== null) {
     const minutes = Number(minutesRaw)
     if (minutes > 0 && Number.isFinite(minutes * 60)) state.bufferMinutes = minutes
-  }
-  const savedConcurrency = readStoredSetting(concurrencyKey)
-  if (savedConcurrency !== null) {
-    const parsed = Number(savedConcurrency)
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= maxConcurrency) {
-      state.concurrency = parsed
-    }
   }
 }
 

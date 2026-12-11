@@ -12,8 +12,11 @@ function createMockEnv() {
 
   const primaryUrl = 'https://cn-sh-bcache-01.bilivideo.com/upgcxcode/video.m4s?os=bcache'
   const backupUrl = 'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/video.m4s?os=upos'
+  const xhrCalls: string[] = []
   const fetchCalls: Array<{ url: string; range: string | null }> = []
-  let failChunkOnce = true
+  const intervals: Array<ReturnType<typeof setInterval>> = []
+  let stallPrimaryXhr = true
+  let failPrimaryFetch = true
 
   class MockXHR extends EventTarget {
     static UNSENT = 0
@@ -34,6 +37,7 @@ function createMockEnv() {
     _headers: Record<string, string> = {}
     _method = ''
     _url = ''
+    _aborted = false
 
     get readyState() {
       return this._readyState
@@ -54,6 +58,7 @@ function createMockEnv() {
       return this._responseText
     }
     open(method: string, url: string) {
+      this._aborted = false
       this._readyState = 1
       this._method = method
       this._url = url
@@ -61,8 +66,33 @@ function createMockEnv() {
     setRequestHeader(k: string, v: string) {
       this._headers[k] = v
     }
-    send() {}
-    abort() {}
+    send() {
+      const targetUrl = this._url
+      xhrCalls.push(targetUrl)
+      if (targetUrl === primaryUrl && stallPrimaryXhr) {
+        // 模拟主线路卡死无响应，等待 watchdog 触发切换下一条线路。
+        return
+      }
+      queueMicrotask(() => {
+        if (this._aborted || this._url !== targetUrl) return
+        this._status = 206
+        this._statusText = 'Partial Content'
+        this._responseURL = targetUrl
+        this._response = fullData.buffer.slice(0)
+        this._readyState = 2
+        this.dispatchEvent(new Event('readystatechange'))
+        this._readyState = 3
+        this.dispatchEvent(new Event('readystatechange'))
+        this.dispatchEvent(new MockProgressEvent('progress', { lengthComputable: true, loaded: totalSize, total: totalSize }))
+        this._readyState = 4
+        this.dispatchEvent(new Event('readystatechange'))
+        this.dispatchEvent(new MockProgressEvent('load', { lengthComputable: true, loaded: totalSize, total: totalSize }))
+        this.dispatchEvent(new MockProgressEvent('loadend', { lengthComputable: true, loaded: totalSize, total: totalSize }))
+      })
+    }
+    abort() {
+      this._aborted = true
+    }
     getResponseHeader() {
       return null
     }
@@ -73,9 +103,12 @@ function createMockEnv() {
 
   const origDispatch = EventTarget.prototype.dispatchEvent
   MockXHR.prototype.dispatchEvent = function (ev: Event) {
-    const handler = (this as unknown as Record<string, unknown>)['on' + ev.type]
-    if (typeof handler === 'function') handler.call(this, ev)
-    return origDispatch.call(this, ev)
+    const allowed = origDispatch.call(this, ev)
+    if (!ev.cancelBubble) {
+      const handler = (this as unknown as Record<string, unknown>)['on' + ev.type]
+      if (typeof handler === 'function') handler.call(this, ev)
+    }
+    return allowed
   }
 
   class MockProgressEvent extends Event {
@@ -110,9 +143,15 @@ function createMockEnv() {
     GM_getValue: (k: string) => gmStorage.get(k),
     GM_setValue: (k: string, v: unknown) => gmStorage.set(k, v),
     console,
-    setTimeout,
+    // 加速 stallMs 定时器以便测试快速验证卡顿切换路径。
+    setTimeout: (fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+      setTimeout(fn, typeof ms === 'number' && ms >= 1000 ? 25 : ms, ...args),
     clearTimeout,
-    setInterval,
+    setInterval: (fn: () => void, ms: number) => {
+      const id = setInterval(fn, ms)
+      intervals.push(id)
+      return id
+    },
     clearInterval,
     performance,
     URL,
@@ -155,8 +194,8 @@ function createMockEnv() {
       if (!m) return new Response(null, { status: 400 })
       const start = Number(m[1])
       const end = Number(m[2])
-      if (url === primaryUrl && start > 0 && failChunkOnce) {
-        failChunkOnce = false
+      if (url === primaryUrl && failPrimaryFetch) {
+        failPrimaryFetch = false
         return new Response(null, { status: 503, statusText: 'Service Unavailable' })
       }
       const slice = fullData.subarray(start, end + 1)
@@ -188,71 +227,92 @@ function createMockEnv() {
   const code = fs.readFileSync(bundlePath, 'utf8')
   vm.runInNewContext(code, sandbox)
 
-  return { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, fetchCalls, gmStorage }
+  return {
+    sandbox,
+    dashMock,
+    fullData,
+    totalSize,
+    primaryUrl,
+    backupUrl,
+    xhrCalls,
+    fetchCalls,
+    gmStorage,
+    setStallPrimaryXhr: (v: boolean) => {
+      stallPrimaryXhr = v
+    },
+    cleanup: () => {
+      for (const id of intervals) clearInterval(id)
+    },
+  }
 }
 
 describe('bilibili-optimize.user.js bundle', () => {
-  it('reorders CDN priority, downloads parallel XHR/Fetch ranges with fallback, and uncaps throughput', async () => {
-    const { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, fetchCalls, gmStorage } = createMockEnv()
+  it('reorders CDN priority, switches to next candidate on stall/error, penalizes stalled host, and uncaps throughput', async () => {
+    const env = createMockEnv()
+    const { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, xhrCalls, fetchCalls, gmStorage } = env
 
-    sandbox.__playinfo__ = {
-      code: 0,
-      data: {
-        dash: {
-          video: [{ baseUrl: backupUrl, backupUrl: [primaryUrl] }],
-          audio: [],
+    try {
+      sandbox.__playinfo__ = {
+        code: 0,
+        data: {
+          dash: {
+            video: [{ baseUrl: backupUrl, backupUrl: [primaryUrl] }],
+            audio: [],
+          },
         },
-      },
+      }
+      const playInfo = sandbox.__playinfo__ as { data: { dash: { video: Array<{ baseUrl: string }> } } }
+      expect(playInfo.data.dash.video[0].baseUrl).toBe(primaryUrl)
+
+      // 1. XHR 主线路卡顿 -> 自动切换备用线路并完成单连接下载
+      const XHR = sandbox.XMLHttpRequest as typeof XMLHttpRequest
+      const xhr1 = new XHR()
+      xhr1.open('GET', primaryUrl, true)
+      xhr1.responseType = 'arraybuffer'
+      xhr1.setRequestHeader('Range', `bytes=0-${totalSize - 1}`)
+
+      await new Promise<void>((resolve, reject) => {
+        xhr1.onloadend = () => resolve()
+        xhr1.onerror = () => reject(new Error('XHR error'))
+        xhr1.send()
+      })
+
+      expect(xhr1.status).toBe(206)
+      expect(xhr1.responseURL).toBe(backupUrl)
+      expect(new Uint8Array(xhr1.response as ArrayBuffer)).toEqual(fullData)
+      expect(xhrCalls).toEqual([primaryUrl, backupUrl])
+
+      // 2. 后续 XHR 直接跳过刚卡顿的主线路，优先走健康的备用线路
+      xhrCalls.length = 0
+      const xhr2 = new XHR()
+      xhr2.open('GET', primaryUrl, true)
+      xhr2.responseType = 'arraybuffer'
+      xhr2.setRequestHeader('Range', `bytes=0-${totalSize - 1}`)
+      await new Promise<void>((resolve, reject) => {
+        xhr2.onloadend = () => resolve()
+        xhr2.onerror = () => reject(new Error('XHR error'))
+        xhr2.send()
+      })
+      expect(xhrCalls).toEqual([backupUrl])
+
+      // 3. Uncapped throughput (> 30000 Kbps)
+      expect(dashMock.getAverageThroughput('video')).toBeGreaterThan(30000)
+
+      // 4. Fetch 单连接请求（无并发切分），命中健康线路仅发 1 次请求
+      fetchCalls.length = 0
+      const fetchFn = sandbox.fetch as typeof fetch
+      const resp = await fetchFn(primaryUrl, { headers: { Range: `bytes=0-${totalSize - 1}` } })
+      expect(resp.status).toBe(206)
+      expect(resp.url).toBe(backupUrl)
+      expect(new Uint8Array(await resp.arrayBuffer())).toEqual(fullData)
+      expect(fetchCalls).toHaveLength(1)
+
+      // 5. GM_setValue persistence via biliCdnDebug
+      ;(sandbox.biliCdnDebug as (m: string) => string)('verbose')
+      expect(gmStorage.get('bili-cdn-blacklist:debug')).toBe('verbose')
+    } finally {
+      env.cleanup()
     }
-    const playInfo = sandbox.__playinfo__ as { data: { dash: { video: Array<{ baseUrl: string }> } } }
-    expect(playInfo.data.dash.video[0].baseUrl).toBe(primaryUrl)
-
-    // XHR parallel Range + per-chunk CDN fallback
-    const XHR = sandbox.XMLHttpRequest as typeof XMLHttpRequest
-    const xhr = new XHR()
-    xhr.open('GET', primaryUrl, true)
-    xhr.responseType = 'arraybuffer'
-    xhr.setRequestHeader('Range', `bytes=0-${totalSize - 1}`)
-
-    const events: string[] = []
-    let maxLoaded = 0
-    await new Promise<void>((resolve, reject) => {
-      xhr.onreadystatechange = () => events.push('rs:' + xhr.readyState)
-      xhr.onprogress = e => {
-        maxLoaded = Math.max(maxLoaded, e.loaded)
-      }
-      xhr.onload = () => events.push('load')
-      xhr.onloadend = () => {
-        events.push('loadend')
-        resolve()
-      }
-      xhr.onerror = () => reject(new Error('XHR error'))
-      xhr.send()
-    })
-
-    expect(xhr.status).toBe(206)
-    expect(xhr.readyState).toBe(4)
-    expect(events).toEqual(['rs:2', 'rs:3', 'rs:4', 'load', 'loadend'])
-    expect(new Uint8Array(xhr.response as ArrayBuffer)).toEqual(fullData)
-    expect(xhr.getResponseHeader('content-range')).toBe(`bytes 0-${totalSize - 1}/${totalSize}`)
-    expect(maxLoaded).toBe(totalSize)
-    expect(fetchCalls).toHaveLength(9)
-    expect(fetchCalls.some(c => c.url === backupUrl)).toBe(true)
-
-    // Uncapped throughput (> 30000 Kbps)
-    expect(dashMock.getAverageThroughput('video')).toBeGreaterThan(30000)
-
-    // Fetch parallel Range (2MB / 256KB = 8 parallel chunks)
-    fetchCalls.length = 0
-    const fetchFn = sandbox.fetch as typeof fetch
-    const resp = await fetchFn(primaryUrl, { headers: { Range: `bytes=0-${totalSize - 1}` } })
-    expect(resp.status).toBe(206)
-    expect(new Uint8Array(await resp.arrayBuffer())).toEqual(fullData)
-    expect(fetchCalls).toHaveLength(8)
-
-    // GM_setValue persistence via biliCdnDebug
-    ;(sandbox.biliCdnDebug as (m: string) => string)('verbose')
-    expect(gmStorage.get('bili-cdn-blacklist:debug')).toBe('verbose')
   })
 
   it('applies forward buffer despite stale mseQuotaExceeded and adapts safely on live quotaExceeded', () => {

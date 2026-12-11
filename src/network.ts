@@ -3,18 +3,12 @@ import {
   isPlayUrl,
   logRoute,
   mediaCandidates,
+  penalizeHost,
   recordCdn,
   rewritePlayInfo,
   rewriteText,
 } from './cdn'
-import { maxBufferedRange, page, stallMs } from './config'
-import {
-  combineAbortSignals,
-  downloadParallelRange,
-  parseClosedRange,
-  shouldSplitRange,
-  type ByteRange,
-} from './parallel'
+import { maxBufferedRange, minSpeedBytesPerSec, page, slowCheckMs, stallMs } from './config'
 import { recordThroughput } from './throughput'
 
 interface XhrRequestMeta {
@@ -22,10 +16,33 @@ interface XhrRequestMeta {
   media: URL | null
   headers: Array<[string, string]>
   stop?: () => void
-  abortParallel?: () => void
   json?: unknown
   originalText?: string
   rewrittenText?: string
+}
+
+function combineAbortSignals(
+  parentSignal: AbortSignal,
+  childSignal: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([parentSignal, childSignal]), cleanup() {} }
+  }
+  const combined = new AbortController()
+  const abort = () => combined.abort()
+  if (parentSignal.aborted || childSignal.aborted) {
+    combined.abort()
+    return { signal: combined.signal, cleanup() {} }
+  }
+  parentSignal.addEventListener('abort', abort, { once: true })
+  childSignal.addEventListener('abort', abort, { once: true })
+  return {
+    signal: combined.signal,
+    cleanup() {
+      parentSignal.removeEventListener('abort', abort)
+      childSignal.removeEventListener('abort', abort)
+    },
+  }
 }
 
 // 返回原生 Response，确保 json、text、clone 和流式读取拿到同一份内容。
@@ -65,12 +82,9 @@ function isSmallRange(response: Response): boolean {
   return response.status === 206 && length > 0 && length <= maxBufferedRange
 }
 
-function formatRawHeaders(headers: Headers): string {
-  const lines: string[] = []
-  headers.forEach((value, key) => {
-    lines.push(`${key}: ${value}`)
-  })
-  return lines.join('\r\n') + (lines.length ? '\r\n' : '')
+function isSlowTransfer(bytes: number, elapsedMs: number): boolean {
+  if (elapsedMs < slowCheckMs) return false
+  return bytes / (elapsedMs / 1000) < minSpeedBytesPerSec
 }
 
 export function installNetworkInterceptors(onMenuRefresh: () => void): void {
@@ -99,36 +113,13 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
 
   async function fetchMedia(receiver: unknown, request: Request, candidates: string[]): Promise<Response> {
     const pageUrl = page.location.href
-    const startedAt = performance.now()
     onMenuRefresh()
-
-    const range = parseClosedRange(request.headers.get('range'))
-    if (shouldSplitRange(range)) {
-      try {
-        const result = await downloadParallelRange({
-          nativeFetch,
-          candidates,
-          range,
-          baseHeaders: request.headers,
-          credentials: request.credentials,
-          signal: request.signal,
-          transport: 'Fetch',
-          pageUrl,
-          onCdnUpdated: onMenuRefresh,
-        })
-        recordThroughput(candidates[0], range.length, performance.now() - startedAt, pageUrl)
-        return copyResponse(result.response, result.buffer, result.headers)
-      } catch (error) {
-        if (request.signal.aborted) throw error
-        const message = error instanceof Error ? error.message : String(error)
-        logRoute(1, '并发分片失败，回退单连接', 'Fetch', candidates[0], { reason: message })
-      }
-    }
 
     for (let index = 0; index < candidates.length; index++) {
       const href = candidates[index]
       const attempt = href === request.url ? request : new page.Request(href, request)
       if (request.signal.aborted) return Reflect.apply(nativeFetch, receiver, [attempt])
+      const attemptStartedAt = performance.now()
       const usingBackup = href !== request.url
       if (usingBackup) {
         logRoute(1, '尝试下一条线路', 'Fetch', href, { attempt: index + 1 })
@@ -141,7 +132,7 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
           recordCdn(response.url || href, 'Fetch', response.status, usingBackup, pageUrl, onMenuRefresh)
           const contentLen = Number(response.headers.get('content-length'))
           if (response.ok && contentLen >= 1e4) {
-            recordThroughput(candidates[0], contentLen, performance.now() - startedAt, pageUrl)
+            recordThroughput(candidates[0], contentLen, performance.now() - attemptStartedAt, pageUrl)
           }
           if (!response.ok && response.type !== 'opaque') {
             logRoute(1, '无更多候选线路', 'Fetch', href, { status: response.status })
@@ -154,11 +145,16 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
           throw error
         }
       }
+
       const watchdog = new AbortController()
+      let abortReason: 'stall' | 'slow' | null = null
       let timer: ReturnType<typeof setTimeout> | undefined
       function resetTimer(): void {
         clearTimeout(timer)
-        timer = setTimeout(() => watchdog.abort(), stallMs)
+        timer = setTimeout(() => {
+          abortReason = 'stall'
+          watchdog.abort()
+        }, stallMs)
       }
       const { signal, cleanup } = combineAbortSignals(request.signal, watchdog.signal)
       try {
@@ -166,6 +162,7 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
         const response = await Reflect.apply(nativeFetch, receiver, [attempt, { signal }])
         if (!response.ok && response.type !== 'opaque') {
           if (response.body) void response.body.cancel().catch(() => {})
+          penalizeHost(href)
           logRoute(1, '当前线路返回错误', 'Fetch', href, { status: response.status })
           continue
         }
@@ -175,7 +172,7 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
           return response
         }
 
-        // 小范围 Range 请求读完才交给播放器，任意两次进度之间卡住都能重试。
+        // 小范围 Range 请求读完才交给播放器，无进展或低速卡顿均可切换下一个候选地址。
         const reader = response.body.getReader()
         const chunks: Uint8Array[] = []
         let totalBytes = 0
@@ -185,17 +182,29 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
           if (done) break
           chunks.push(value)
           totalBytes += value.byteLength
+          if (isSlowTransfer(totalBytes, performance.now() - attemptStartedAt)) {
+            abortReason = 'slow'
+            void reader.cancel().catch(() => {})
+            watchdog.abort()
+            throw new DOMException('Slow transfer', 'AbortError')
+          }
           resetTimer()
         }
         const result = copyResponse(response, new Blob(chunks as BlobPart[]))
-        recordThroughput(candidates[0], totalBytes, performance.now() - startedAt, pageUrl)
+        recordThroughput(candidates[0], totalBytes, performance.now() - attemptStartedAt, pageUrl)
         recordCdn(response.url || href, 'Fetch', response.status, usingBackup, pageUrl, onMenuRefresh)
         if (usingBackup) logRoute(1, '备用线路已完成分片', 'Fetch', href, { status: response.status })
         return result
       } catch (error) {
         if (request.signal.aborted) throw error
+        penalizeHost(href)
         logRoute(1, '当前线路请求失败', 'Fetch', href, {
-          reason: watchdog.signal.aborted ? '分片请求无进展' : '网络或分片读取错误',
+          reason:
+            abortReason === 'slow'
+              ? '分片下载过慢'
+              : watchdog.signal.aborted
+                ? '分片请求无进展'
+                : '网络或分片读取错误',
         })
       } finally {
         clearTimeout(timer)
@@ -209,7 +218,7 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
     const rawUrl = input instanceof page.Request ? input.url : input
     const url = httpUrl(rawUrl)
     const candidates = mediaCandidates(url)
-    if (candidates && (candidates.length === 1 || typeof AbortSignal.any === 'function')) {
+    if (candidates) {
       try {
         const request = new page.Request(input, init)
         if (request.method === 'GET' && !request.headers.has('authorization') && request.credentials !== 'include') {
@@ -242,7 +251,6 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
   const xhrPrototype = page.XMLHttpRequest.prototype
   const nativeOpen = xhrPrototype.open
   const nativeSend = xhrPrototype.send
-  const nativeAbort = xhrPrototype.abort
   const nativeSetHeader = xhrPrototype.setRequestHeader
   const playRequests = new WeakMap<XMLHttpRequest, XhrRequestMeta>()
 
@@ -287,180 +295,6 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
     }
   }
 
-  xhrPrototype.abort = function abort(this: XMLHttpRequest): void {
-    const request = playRequests.get(this)
-    if (request?.abortParallel) {
-      request.abortParallel()
-      return
-    }
-    Reflect.apply(nativeAbort, this, [])
-  }
-
-  function sendParallelMediaXhr(
-    xhr: XMLHttpRequest,
-    request: XhrRequestMeta,
-    candidates: string[],
-    range: ByteRange,
-  ): void {
-    const pageUrl = page.location.href
-    const responseType = xhr.responseType
-    const startedAt = performance.now()
-    const controller = new AbortController()
-    let finished = false
-    const syntheticState = {
-      readyState: page.XMLHttpRequest.OPENED as number,
-      status: 0,
-      statusText: '',
-      responseURL: candidates[0],
-      response: null as ArrayBuffer | Blob | null,
-      headers: new page.Headers(),
-      rawHeaders: '',
-    }
-
-    Object.defineProperties(xhr, {
-      readyState: { configurable: true, get: () => syntheticState.readyState },
-      status: { configurable: true, get: () => syntheticState.status },
-      statusText: { configurable: true, get: () => syntheticState.statusText },
-      responseURL: { configurable: true, get: () => syntheticState.responseURL },
-      response: { configurable: true, get: () => syntheticState.response },
-      getResponseHeader: {
-        configurable: true,
-        value: (name: string) => syntheticState.headers.get(name),
-      },
-      getAllResponseHeaders: {
-        configurable: true,
-        value: () => syntheticState.rawHeaders,
-      },
-    })
-
-    // 动态兼容播放器运行期通过 xhr.timeout 延长超时（ProgressTimeout）。
-    let timeoutChecker: ReturnType<typeof setTimeout> | undefined
-    let timedOut = false
-    function checkTimeout(): void {
-      if (finished) return
-      const currentTimeout = xhr.timeout
-      if (currentTimeout > 0) {
-        const elapsed = performance.now() - startedAt
-        if (elapsed >= currentTimeout) {
-          timedOut = true
-          controller.abort()
-          finishWith('timeout', 0)
-          return
-        }
-        timeoutChecker = setTimeout(checkTimeout, Math.min(500, currentTimeout - elapsed + 10))
-      } else {
-        timeoutChecker = setTimeout(checkTimeout, 500)
-      }
-    }
-    if (xhr.timeout > 0) timeoutChecker = setTimeout(checkTimeout, Math.min(500, xhr.timeout))
-
-    function cleanup(): void {
-      clearTimeout(timeoutChecker)
-      request.stop = undefined
-      request.abortParallel = undefined
-    }
-
-    function finishWith(eventName: 'load' | 'error' | 'abort' | 'timeout', loadedBytes: number): void {
-      if (finished) return
-      finished = true
-      cleanup()
-      if (eventName !== 'load') {
-        syntheticState.status = 0
-        syntheticState.statusText = ''
-        syntheticState.response = null
-      }
-      syntheticState.readyState = page.XMLHttpRequest.DONE
-      xhr.dispatchEvent(new page.Event('readystatechange'))
-      xhr.dispatchEvent(
-        new page.ProgressEvent(eventName, {
-          lengthComputable: eventName === 'load',
-          loaded: loadedBytes,
-          total: eventName === 'load' ? range.length : 0,
-        }),
-      )
-      xhr.dispatchEvent(
-        new page.ProgressEvent('loadend', {
-          lengthComputable: eventName === 'load',
-          loaded: loadedBytes,
-          total: eventName === 'load' ? range.length : 0,
-        }),
-      )
-    }
-
-    request.abortParallel = () => {
-      if (finished) return
-      controller.abort()
-      finishWith('abort', 0)
-    }
-    request.stop = () => {
-      if (!finished) {
-        finished = true
-        controller.abort()
-        cleanup()
-      }
-    }
-
-    const baseHeaders = new page.Headers()
-    for (const [name, value] of request.headers) baseHeaders.append(name, value)
-    onMenuRefresh()
-
-    let headersDispatched = false
-    let loadingDispatched = false
-
-    downloadParallelRange({
-      nativeFetch,
-      candidates,
-      range,
-      baseHeaders,
-      credentials: 'omit',
-      signal: controller.signal,
-      transport: 'XHR',
-      pageUrl,
-      onCdnUpdated: onMenuRefresh,
-      onHeaders(response, mergedHeaders, url) {
-        if (finished || headersDispatched) return
-        headersDispatched = true
-        syntheticState.status = response.status
-        syntheticState.statusText = response.statusText || 'Partial Content'
-        syntheticState.responseURL = url
-        syntheticState.headers = mergedHeaders
-        syntheticState.rawHeaders = formatRawHeaders(mergedHeaders)
-        syntheticState.readyState = page.XMLHttpRequest.HEADERS_RECEIVED
-        xhr.dispatchEvent(new page.Event('readystatechange'))
-      },
-      onProgress(loaded, total) {
-        if (finished) return
-        if (!loadingDispatched) {
-          loadingDispatched = true
-          syntheticState.readyState = page.XMLHttpRequest.LOADING
-          xhr.dispatchEvent(new page.Event('readystatechange'))
-        }
-        xhr.dispatchEvent(
-          new page.ProgressEvent('progress', {
-            lengthComputable: true,
-            loaded,
-            total,
-          }),
-        )
-      },
-    })
-      .then(result => {
-        if (finished) return
-        recordThroughput(candidates[0], range.length, performance.now() - startedAt, pageUrl)
-        syntheticState.status = result.response.status
-        syntheticState.statusText = result.response.statusText || 'Partial Content'
-        syntheticState.responseURL = result.url
-        syntheticState.headers = result.headers
-        syntheticState.rawHeaders = formatRawHeaders(result.headers)
-        syntheticState.response = responseType === 'blob' ? new Blob([result.buffer]) : result.buffer
-        finishWith('load', range.length)
-      })
-      .catch(() => {
-        if (finished || timedOut) return
-        finishWith('error', 0)
-      })
-  }
-
   function sendMediaXhr(
     xhr: XMLHttpRequest,
     request: XhrRequestMeta,
@@ -471,31 +305,9 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
     let timer: ReturnType<typeof setTimeout> | undefined
     let reopening = false
     const responseType = xhr.responseType
-    const timeout = xhr.timeout
     const pageUrl = page.location.href
-    const startedAt = performance.now()
+    let attemptStartedAt = performance.now()
     onMenuRefresh()
-
-    function resetTimer(): void {
-      clearTimeout(timer)
-      if (index < candidates.length - 1 && (!timeout || timeout > stallMs)) {
-        timer = setTimeout(() => {
-          if (xhr.readyState === page.XMLHttpRequest.DONE) return
-          logRoute(1, '当前线路请求失败', 'XHR', candidates[index], { reason: '分片请求无进展' })
-          index++
-          try {
-            reopen()
-            logRoute(1, '尝试下一条线路', 'XHR', candidates[index], { attempt: index + 1 })
-            resetTimer()
-            Reflect.apply(nativeSend, xhr, args)
-          } catch {
-            logRoute(1, '备用线路启动失败', 'XHR', candidates[index])
-            stop()
-            xhr.abort()
-          }
-        }, stallMs)
-      }
-    }
 
     function reopen(): void {
       reopening = true
@@ -508,20 +320,102 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
       }
     }
 
+    function switchToNext(reason: string, details: Record<string, unknown> = {}): boolean {
+      if (index >= candidates.length - 1) return false
+      clearTimeout(timer)
+      const failedHref = candidates[index]
+      penalizeHost(failedHref)
+      logRoute(1, '当前线路请求失败', 'XHR', failedHref, { reason, ...details })
+      index++
+      attemptStartedAt = performance.now()
+      try {
+        reopen()
+        logRoute(1, '尝试下一条线路', 'XHR', candidates[index], { attempt: index + 1 })
+        resetTimer()
+        Reflect.apply(nativeSend, xhr, args)
+        return true
+      } catch {
+        logRoute(1, '备用线路启动失败', 'XHR', candidates[index])
+        stop()
+        xhr.abort()
+        return false
+      }
+    }
+
+    function resetTimer(): void {
+      clearTimeout(timer)
+      if (index < candidates.length - 1) {
+        timer = setTimeout(() => {
+          if (xhr.readyState === page.XMLHttpRequest.DONE) return
+          switchToNext('分片请求无进展')
+        }, stallMs)
+      }
+    }
+
+    function onProgress(event: Event): void {
+      if (reopening) {
+        event.stopImmediatePropagation()
+        return
+      }
+      const loaded = (event as ProgressEvent).loaded
+      if (
+        index < candidates.length - 1 &&
+        typeof loaded === 'number' &&
+        isSlowTransfer(loaded, performance.now() - attemptStartedAt)
+      ) {
+        event.stopImmediatePropagation()
+        switchToNext('分片下载过慢')
+        return
+      }
+      resetTimer()
+    }
+
     function onReadyState(event: Event): void {
-      if (reopening) event.stopImmediatePropagation()
-      else if (xhr.readyState === page.XMLHttpRequest.HEADERS_RECEIVED) resetTimer()
-      else if (xhr.readyState === page.XMLHttpRequest.DONE) clearTimeout(timer)
+      if (reopening) {
+        event.stopImmediatePropagation()
+        return
+      }
+      if (xhr.readyState === page.XMLHttpRequest.HEADERS_RECEIVED) {
+        resetTimer()
+      } else if (xhr.readyState === page.XMLHttpRequest.DONE) {
+        clearTimeout(timer)
+        if (xhr.status >= 400 && index < candidates.length - 1) {
+          event.stopImmediatePropagation()
+          switchToNext('HTTP 响应错误', { status: xhr.status })
+        }
+      }
     }
 
     function onFailure(event: Event): void {
-      logRoute(1, '当前线路请求失败', 'XHR', candidates[index], {
-        reason: event.type === 'timeout' ? 'XHR 请求超时' : '网络错误',
-      })
+      if (reopening) {
+        event.stopImmediatePropagation()
+        return
+      }
+      const reason = event.type === 'timeout' ? 'XHR 请求超时' : '网络错误'
+      if (index < candidates.length - 1) {
+        event.stopImmediatePropagation()
+        switchToNext(reason)
+        return
+      }
+      penalizeHost(candidates[index])
+      logRoute(1, '无更多候选线路', 'XHR', candidates[index], { reason })
     }
 
-    function onLoad(): void {
+    function onAbort(event: Event): void {
+      if (reopening) event.stopImmediatePropagation()
+    }
+
+    function onLoad(event: Event): void {
+      if (reopening) {
+        event.stopImmediatePropagation()
+        return
+      }
       const href = candidates[index]
+      if (xhr.status >= 400 && index < candidates.length - 1) {
+        event.stopImmediatePropagation()
+        switchToNext('HTTP 响应错误', { status: xhr.status })
+        return
+      }
       recordCdn(xhr.responseURL || href, 'XHR', xhr.status, href !== request.media?.href, pageUrl, onMenuRefresh)
       if (xhr.status >= 200 && xhr.status < 300) {
         const bytes =
@@ -530,35 +424,51 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
             : xhr.response instanceof Blob
               ? xhr.response.size
               : 0
-        if (bytes >= 1e4) recordThroughput(candidates[0], bytes, performance.now() - startedAt, pageUrl)
+        if (bytes >= 1e4) recordThroughput(candidates[0], bytes, performance.now() - attemptStartedAt, pageUrl)
       }
       if (xhr.status >= 400) {
-        logRoute(1, '当前线路返回错误', 'XHR', href, { status: xhr.status })
+        penalizeHost(href)
+        logRoute(1, '无更多候选线路', 'XHR', href, { status: xhr.status })
       } else if (xhr.status >= 200 && xhr.status < 300 && href !== request.media?.href) {
         logRoute(1, '备用线路已完成分片', 'XHR', href, { status: xhr.status })
       }
     }
 
+    function onLoadEnd(event: Event): void {
+      if (reopening) {
+        event.stopImmediatePropagation()
+        return
+      }
+      stop()
+    }
+
     function stop(): void {
       clearTimeout(timer)
       xhr.removeEventListener('readystatechange', onReadyState, true)
-      xhr.removeEventListener('progress', resetTimer, true)
+      xhr.removeEventListener('progress', onProgress, true)
       xhr.removeEventListener('error', onFailure, true)
       xhr.removeEventListener('timeout', onFailure, true)
+      xhr.removeEventListener('abort', onAbort, true)
       xhr.removeEventListener('load', onLoad, true)
-      xhr.removeEventListener('loadend', stop, true)
+      xhr.removeEventListener('loadend', onLoadEnd, true)
       request.stop = undefined
     }
 
     request.stop = stop
     xhr.addEventListener('readystatechange', onReadyState, true)
-    xhr.addEventListener('progress', resetTimer, true)
+    xhr.addEventListener('progress', onProgress, true)
     xhr.addEventListener('error', onFailure, true)
     xhr.addEventListener('timeout', onFailure, true)
+    xhr.addEventListener('abort', onAbort, true)
     xhr.addEventListener('load', onLoad, true)
-    xhr.addEventListener('loadend', stop, true)
+    xhr.addEventListener('loadend', onLoadEnd, true)
     try {
-      logRoute(2, '发起分片请求', 'XHR', candidates[0])
+      if (candidates[0] !== request.media?.href) {
+        reopen()
+        logRoute(1, '跳过近期卡顿线路', 'XHR', candidates[0])
+      } else {
+        logRoute(2, '发起分片请求', 'XHR', candidates[0])
+      }
       resetTimer()
       Reflect.apply(nativeSend, xhr, args)
     } catch (error) {
@@ -579,12 +489,6 @@ export function installNetworkInterceptors(onMenuRefresh: () => void): void {
       !request.headers.some(([name]) => name.toLowerCase() === 'authorization') &&
       (this.responseType === 'arraybuffer' || this.responseType === 'blob')
     ) {
-      const rangeHeader = request.headers.find(([name]) => name.toLowerCase() === 'range')?.[1]
-      const range = parseClosedRange(rangeHeader)
-      if (shouldSplitRange(range)) {
-        sendParallelMediaXhr(this, request, candidates, range)
-        return
-      }
       sendMediaXhr(this, request, candidates, body === undefined ? [] : [body])
       return
     }

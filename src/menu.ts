@@ -2,12 +2,9 @@ import { GM_registerMenuCommand, GM_unregisterMenuCommand } from '$'
 import { getBufferedAhead, resetFailedBufferDash, startBufferTimer } from './buffer'
 import {
   bufferKey,
-  concurrencyKey,
   debugKey,
   debugLabels,
   debugLevels,
-  maxConcurrency,
-  minSplitBytes,
   nextDebugMode,
   page,
   saveSetting,
@@ -54,10 +51,6 @@ export function showStatus(): void {
   const videoKbps = getUncappedThroughput('video')
   const audioKbps = getUncappedThroughput('audio')
   lines.push(
-    '并发分片：' +
-      (state.concurrency > 1
-        ? `${state.concurrency} 线程（≥${Math.round(minSplitBytes / 1024)} KB 启用）`
-        : '关闭'),
     '实测视频速度：' +
       (videoKbps === null ? '等待分片' : `${videoKbps} Kbps (${(videoKbps / 8000).toFixed(2)} MB/s)`),
     '实测音频速度：' + (audioKbps === null ? '等待分片' : `${audioKbps} Kbps`),
@@ -86,22 +79,6 @@ function configureBuffer(): void {
   refreshMenu()
 }
 
-function configureConcurrency(): void {
-  const input = page.prompt(
-    `单分片并发线程数（1 ~ ${maxConcurrency}）。输入 1 关闭并发，默认 8。`,
-    String(state.concurrency),
-  )
-  if (input === null || !input.trim()) return
-  const value = Number(input)
-  if (!Number.isInteger(value) || value < 1 || value > maxConcurrency) {
-    page.alert(`请输入 1 到 ${maxConcurrency} 之间的整数。`)
-    return
-  }
-  state.concurrency = value
-  saveSetting(concurrencyKey, String(value))
-  refreshMenu()
-}
-
 export function setDebugMode(mode?: DebugMode): DebugMode {
   if (mode === undefined) return state.debugMode
   if (!debugLevels.has(mode)) throw new TypeError('日志级别可选 off、info 或 verbose')
@@ -119,6 +96,4 @@ export function refreshMenu(): void {
   setMenuCommand('bili-cdn-logging', caption, () => setDebugMode(nextDebugMode[state.debugMode]))
   const target = state.bufferMinutes ? state.bufferMinutes + ' 分钟' : '播放器默认'
   setMenuCommand('bili-cdn-buffer', '向前缓冲：' + target, configureBuffer)
-  const concLabel = state.concurrency > 1 ? state.concurrency + ' 线程' : '关闭（单连接）'
-  setMenuCommand('bili-cdn-concurrency', '并发分片：' + concLabel, configureConcurrency)
 }

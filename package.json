@@ -1,7 +1,7 @@
 {
   "name": "bili-optimize",
   "version": "1.4.0",
-  "description": "B 站优化：CDN 选路回退、自定义向前缓冲、解除 30000 Kbps 测速上限、分片并发拉流",
+  "description": "B 站优化：CDN 选路与卡顿切线、自定义向前缓冲、解除 30000 Kbps 测速上限",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.28.0",

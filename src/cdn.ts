@@ -1,7 +1,32 @@
-import { cdnPriority, debugLevels, page, state, type MediaKind } from './config'
+import { cdnPriority, debugLevels, hostPenaltyMs, page, state, type MediaKind } from './config'
 
 const mediaGroups = new Map<string, string[]>()
 const mediaTypes = new Map<string, MediaKind>()
+const penalizedHosts = new Map<string, number>()
+
+export function penalizeHost(href: string): void {
+  const url = httpUrl(href)
+  if (!url) return
+  penalizedHosts.set(url.host, Date.now() + hostPenaltyMs)
+  if (penalizedHosts.size > 128) {
+    const now = Date.now()
+    for (const [host, until] of penalizedHosts) {
+      if (until <= now) penalizedHosts.delete(host)
+    }
+  }
+}
+
+function isHostPenalized(href: string, now: number): boolean {
+  const url = httpUrl(href)
+  if (!url) return false
+  const until = penalizedHosts.get(url.host)
+  if (!until) return false
+  if (until <= now) {
+    penalizedHosts.delete(url.host)
+    return false
+  }
+  return true
+}
 
 export function matchesHost(host: string, suffix: string): boolean {
   return host === suffix || host.endsWith('.' + suffix)
@@ -106,8 +131,17 @@ export function storeMediaGroup(urls: URL[], mediaType: MediaKind | null): void 
 export function mediaCandidates(url: URL | null): string[] | null {
   const group = url && mediaGroups.get(url.href)
   if (!group) return null
-  // 先请求播放器选择的线路，再按优先级尝试其余候选。
-  return group[0] === url.href ? group : [url.href, ...group.filter(href => href !== url.href)]
+  const ordered = group[0] === url.href ? group : [url.href, ...group.filter(href => href !== url.href)]
+  if (!penalizedHosts.size) return ordered
+  const now = Date.now()
+  const healthy: string[] = []
+  const penalized: string[] = []
+  for (const href of ordered) {
+    if (isHostPenalized(href, now)) penalized.push(href)
+    else healthy.push(href)
+  }
+  // 近期发生卡顿或失败的节点排到队尾，优先尝试其余健康线路。
+  return healthy.length ? [...healthy, ...penalized] : ordered
 }
 
 export function getMediaType(href: string): MediaKind | undefined {
