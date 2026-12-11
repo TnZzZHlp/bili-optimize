@@ -1,0 +1,55 @@
+name: Build and Publish Userscript
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build userscript
+        run: pnpm build
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Push compiled script to dist branch
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR=$(mktemp -d)
+          cp dist/bilibili-optimize.user.js "$STAGE_DIR/bilibili-optimize.user.js"
+
+          cd "$STAGE_DIR"
+          git init -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bilibili-optimize.user.js
+          git commit -m "chore: build userscript from ${GITHUB_SHA:0:7}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin dist:dist
