@@ -18,6 +18,8 @@ export default defineConfig({
         downloadURL: 'https://raw.githubusercontent.com/TnZzZHlp/bili-optimize/dist/bilibili-optimize.user.js',
         grant: [
           'unsafeWindow',
+          'GM_getValue',
+          'GM_setValue',
           'GM_registerMenuCommand',
           'GM_unregisterMenuCommand',
         ],

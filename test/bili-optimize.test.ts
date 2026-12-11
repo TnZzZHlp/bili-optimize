@@ -105,7 +105,10 @@ function createMockEnv() {
   const apiMock = { __core: () => coreMock }
 
   const storage = new Map<string, string>()
+  const gmStorage = new Map<string, unknown>()
   const sandbox: Record<string, unknown> = {
+    GM_getValue: (k: string) => gmStorage.get(k),
+    GM_setValue: (k: string, v: unknown) => gmStorage.set(k, v),
     console,
     setTimeout,
     clearTimeout,
@@ -185,12 +188,12 @@ function createMockEnv() {
   const code = fs.readFileSync(bundlePath, 'utf8')
   vm.runInNewContext(code, sandbox)
 
-  return { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, fetchCalls }
+  return { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, fetchCalls, gmStorage }
 }
 
 describe('bilibili-optimize.user.js bundle', () => {
   it('reorders CDN priority, downloads parallel XHR/Fetch ranges with fallback, and uncaps throughput', async () => {
-    const { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, fetchCalls } = createMockEnv()
+    const { sandbox, dashMock, fullData, totalSize, primaryUrl, backupUrl, fetchCalls, gmStorage } = createMockEnv()
 
     sandbox.__playinfo__ = {
       code: 0,
@@ -233,18 +236,22 @@ describe('bilibili-optimize.user.js bundle', () => {
     expect(new Uint8Array(xhr.response as ArrayBuffer)).toEqual(fullData)
     expect(xhr.getResponseHeader('content-range')).toBe(`bytes 0-${totalSize - 1}/${totalSize}`)
     expect(maxLoaded).toBe(totalSize)
-    expect(fetchCalls).toHaveLength(5)
+    expect(fetchCalls).toHaveLength(9)
     expect(fetchCalls.some(c => c.url === backupUrl)).toBe(true)
 
     // Uncapped throughput (> 30000 Kbps)
     expect(dashMock.getAverageThroughput('video')).toBeGreaterThan(30000)
 
-    // Fetch parallel Range
+    // Fetch parallel Range (2MB / 256KB = 8 parallel chunks)
     fetchCalls.length = 0
     const fetchFn = sandbox.fetch as typeof fetch
     const resp = await fetchFn(primaryUrl, { headers: { Range: `bytes=0-${totalSize - 1}` } })
     expect(resp.status).toBe(206)
     expect(new Uint8Array(await resp.arrayBuffer())).toEqual(fullData)
-    expect(fetchCalls).toHaveLength(4)
+    expect(fetchCalls).toHaveLength(8)
+
+    // GM_setValue persistence via biliCdnDebug
+    ;(sandbox.biliCdnDebug as (m: string) => string)('verbose')
+    expect(gmStorage.get('bili-cdn-blacklist:debug')).toBe('verbose')
   })
 })

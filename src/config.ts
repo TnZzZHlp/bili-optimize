@@ -1,4 +1,4 @@
-import { unsafeWindow } from '$'
+import { GM_getValue, GM_setValue, unsafeWindow } from '$'
 
 export type DebugMode = 'off' | 'info' | 'verbose'
 export type MediaKind = 'video' | 'audio'
@@ -71,7 +71,7 @@ export const maxBufferedRange = 8 * 1024 * 1024
 export const minSplitBytes = 512 * 1024
 export const minChunkBytes = 256 * 1024
 export const maxSplitBytes = 32 * 1024 * 1024
-export const maxConcurrency = 8
+export const maxConcurrency = 16
 
 export const debugKey = 'bili-cdn-blacklist:debug'
 export const bufferKey = 'bili-cdn-priority:forward-buffer-minutes'
@@ -98,33 +98,59 @@ export const nextDebugMode: Record<DebugMode, DebugMode> = {
 export const state = {
   debugMode: 'info' as DebugMode,
   bufferMinutes: 0,
-  concurrency: 4,
+  concurrency: 8,
   bufferStatus: '播放器默认',
   recentCdn: null as RecentCdnRecord | null,
 }
 
-export function loadSavedSettings(): void {
+function readStoredSetting(key: string): string | null {
   try {
-    const saved = page.localStorage.getItem(debugKey) as DebugMode | null
-    if (saved && debugLevels.has(saved)) state.debugMode = saved
-    const minutes = Number(page.localStorage.getItem(bufferKey))
-    if (minutes > 0 && Number.isFinite(minutes * 60)) state.bufferMinutes = minutes
-    const savedConcurrency = page.localStorage.getItem(concurrencyKey)
-    if (savedConcurrency !== null) {
-      const parsed = Number(savedConcurrency)
-      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= maxConcurrency) {
-        state.concurrency = parsed
-      }
+    if (typeof GM_getValue === 'function') {
+      const value = GM_getValue<unknown>(key)
+      if (value !== undefined && value !== null) return String(value)
     }
   } catch {
-    // 页面禁止本地存储时仍可对当前页面使用内存设置。
+    // 忽略 GM 存储异常，尝试回退 localStorage。
+  }
+  try {
+    return page.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+export function loadSavedSettings(): void {
+  const saved = readStoredSetting(debugKey) as DebugMode | null
+  if (saved && debugLevels.has(saved)) state.debugMode = saved
+  const minutesRaw = readStoredSetting(bufferKey)
+  if (minutesRaw !== null) {
+    const minutes = Number(minutesRaw)
+    if (minutes > 0 && Number.isFinite(minutes * 60)) state.bufferMinutes = minutes
+  }
+  const savedConcurrency = readStoredSetting(concurrencyKey)
+  if (savedConcurrency !== null) {
+    const parsed = Number(savedConcurrency)
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= maxConcurrency) {
+      state.concurrency = parsed
+    }
   }
 }
 
 export function saveSetting(key: string, value: string): void {
+  let savedToGm = false
   try {
-    page.localStorage.setItem(key, value)
+    if (typeof GM_setValue === 'function') {
+      GM_setValue(key, value)
+      savedToGm = true
+    }
   } catch {
-    // 保留当前页面设置。
+    // 忽略 GM 写入异常，回退 localStorage。
+  }
+  if (!savedToGm) {
+    try {
+      page.localStorage.setItem(key, value)
+    } catch {
+      // 保留当前页面设置。
+    }
   }
 }

@@ -88,7 +88,7 @@ function configureBuffer(): void {
 
 function configureConcurrency(): void {
   const input = page.prompt(
-    `单分片并发线程数（1 ~ ${maxConcurrency}）。输入 1 关闭并发，推荐 3 或 4。`,
+    `单分片并发线程数（1 ~ ${maxConcurrency}）。输入 1 关闭并发，默认 8。`,
     String(state.concurrency),
   )
   if (input === null || !input.trim()) return
